@@ -1,7 +1,6 @@
 from cubed.array_api.creation_functions import asarray, zeros_like
 from cubed.array_api.data_type_functions import astype, result_type
 from cubed.array_api.dtypes import _promote_scalars, _real_numeric_dtypes
-from cubed.array_api.manipulation_functions import reshape
 from cubed.array_api.statistical_functions import max, sum
 from cubed.backend_array_api import namespace as nxp
 from cubed.core.ops import arg_reduction, blockwise, elemwise
@@ -10,13 +9,6 @@ from cubed.core.ops import arg_reduction, blockwise, elemwise
 def argmax(x, /, *, axis=None, keepdims=False, split_every=None):
     if x.dtype not in _real_numeric_dtypes:
         raise TypeError("Only real numeric dtypes are allowed in argmax")
-    if axis is None:
-        out_shape = (1,) * x.ndim if keepdims else ()
-        x = reshape(x, (-1,))
-        out = arg_reduction(
-            x, nxp.argmax, axis=0, keepdims=False, split_every=split_every
-        )
-        return reshape(out, out_shape)
     return arg_reduction(
         x,
         nxp.argmax,
@@ -29,13 +21,6 @@ def argmax(x, /, *, axis=None, keepdims=False, split_every=None):
 def argmin(x, /, *, axis=None, keepdims=False, split_every=None):
     if x.dtype not in _real_numeric_dtypes:
         raise TypeError("Only real numeric dtypes are allowed in argmin")
-    if axis is None:
-        out_shape = (1,) * x.ndim if keepdims else ()
-        x = reshape(x, (-1,))
-        out = arg_reduction(
-            x, nxp.argmin, axis=0, keepdims=False, split_every=split_every
-        )
-        return reshape(out, out_shape)
     return arg_reduction(
         x,
         nxp.argmin,

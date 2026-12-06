@@ -889,6 +889,52 @@ def test_argmax(spec):
     )
 
 
+@pytest.mark.parametrize(
+    ("cubed_func", "numpy_func", "extremum"),
+    [
+        (xp.argmax, np.argmax, 1),
+        (xp.argmin, np.argmin, -1),
+        (cubed.nanargmax, np.nanargmax, 1),
+        (cubed.nanargmin, np.nanargmin, -1),
+    ],
+)
+@pytest.mark.parametrize("keepdims", [False, True])
+def test_arg_reduction_global(spec, cubed_func, numpy_func, extremum, keepdims):
+    values = np.zeros((5, 5, 9), dtype=np.int64)
+    # The first chunk contains the later of the two equal extrema.
+    values[0, 1, 0] = values[0, 0, 4] = extremum
+    a = xp.asarray(values, chunks=(2, 3, 4), spec=spec)
+    b = cubed_func(a, keepdims=keepdims, split_every=2)
+
+    assert b.shape == ((1, 1, 1) if keepdims else ())
+    assert_array_equal(b.compute(), numpy_func(values, keepdims=keepdims))
+    assert all(
+        node.get("op_name") != "rechunk" for _, node in b.plan().dag.nodes(data=True)
+    )
+
+
+@pytest.mark.parametrize(("cubed_func", "numpy_func"), [(xp.argmax, np.argmax), (xp.argmin, np.argmin)])
+def test_arg_reduction_global_nan(spec, cubed_func, numpy_func):
+    values = np.zeros((5, 5))
+    values[1, 0] = values[0, 3] = np.nan
+    a = xp.asarray(values, chunks=(2, 3), spec=spec)
+
+    assert_array_equal(cubed_func(a).compute(), numpy_func(values))
+
+
+@pytest.mark.parametrize(("cubed_func", "value"), [(cubed.nanargmax, -np.inf), (cubed.nanargmin, np.inf)])
+def test_nanarg_reduction_global_nan_chunks(spec, cubed_func, value):
+    values = np.full((5, 5), np.nan)
+    a = xp.asarray(values, chunks=(2, 3), spec=spec)
+    with pytest.raises(ValueError, match="All-NaN slice encountered"):
+        cubed_func(a).compute()
+
+    # The only valid element is in a smaller edge chunk.
+    values[4, 4] = value
+    a = xp.asarray(values, chunks=(2, 3), spec=spec)
+    assert_array_equal(cubed_func(a).compute(), np.array(24))
+
+
 def test_argmax_axis_0(spec):
     a = xp.asarray([[11, 12, 13], [11, 11, 14], [10, 13, 11]], chunks=(2, 2), spec=spec)
     b = xp.argmax(a, axis=0)
