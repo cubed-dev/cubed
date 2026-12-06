@@ -4,7 +4,7 @@ import numbers
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from functools import partial
-from itertools import chain, product
+from itertools import accumulate, chain, product
 from numbers import Integral, Number
 from typing import (
     TYPE_CHECKING,
@@ -1334,32 +1334,104 @@ def _partial_reduce(arrays, reduce_func=None, initial_func=None, axis=None):
 
 def arg_reduction(x, /, arg_func, axis=None, *, keepdims=False, split_every=None):
     """A reduction that returns the array indexes, not the values."""
+    return _arg_reduction(x, arg_func, axis, keepdims, split_every, ignore_nan=False)
+
+
+def nanarg_reduction(x, /, arg_func, axis=None, *, keepdims=False, split_every=None):
+    """A reduction that returns the array indexes, not the values, and which raises for all-NaN slices."""
+    return _arg_reduction(x, arg_func, axis, keepdims, split_every, ignore_nan=True)
+
+
+def _arg_reduction(x, arg_func, axis, keepdims, split_every, *, ignore_nan):
     dtype = nxp.__array_namespace_info__().default_dtypes(device=x.device)["indexing"]
     intermediate_dtype = [("i", dtype), ("v", x.dtype)]
 
-    # initial map does arg reduction on each block, and uses block id to find the absolute index within whole array
-    chunks = tuple((1,) * len(c) if i == axis else c for i, c in enumerate(x.chunks))
-    out = map_blocks(
-        partial(_arg_map_func, arg_func=arg_func),
-        x,
-        dtype=intermediate_dtype,
-        chunks=chunks,
-        axis=axis,
-        size=to_chunksize(x.chunks)[axis],
-    )
+    if axis is None:
+        chunks = tuple((1,) * len(c) for c in x.chunks)
+        starts = tuple(tuple(accumulate(c, initial=0)) for c in x.chunks)
+        strides = tuple(math.prod(x.shape[i + 1 :]) for i in range(x.ndim))
+        out = map_blocks(
+            partial(
+                _arg_global_map_func,
+                arg_func=arg_func,
+                starts=starts,
+                strides=strides,
+                ignore_nan=ignore_nan,
+            ),
+            x,
+            dtype=intermediate_dtype,
+            chunks=chunks,
+            # Flattening a non-contiguous block may require a copy.
+            extra_projected_mem=x.chunkmem,
+        )
+        combine_func = partial(
+            _arg_global_combine, arg_func=arg_func, ignore_nan=ignore_nan
+        )
+    else:
+        chunks = tuple(
+            (1,) * len(c) if i == axis else c for i, c in enumerate(x.chunks)
+        )
+        out = map_blocks(
+            partial(_arg_map_func, arg_func=arg_func),
+            x,
+            dtype=intermediate_dtype,
+            chunks=chunks,
+            axis=axis,
+            size=to_chunksize(x.chunks)[axis],
+        )
+        combine_func = partial(_arg_combine, arg_func=arg_func)
 
-    # then reduce across blocks
     return reduction(
         out,
         _arg_func,
-        combine_func=partial(_arg_combine, arg_func=arg_func),
-        aggregate_func=_arg_aggregate,
+        combine_func=combine_func,
+        aggregate_func=_nanarg_aggregate if ignore_nan else _arg_aggregate,
         axis=axis,
         intermediate_dtype=intermediate_dtype,
         dtype=dtype,
         keepdims=keepdims,
         split_every=split_every,
     )
+
+
+def _arg_global_map_func(a, *, arg_func, starts, strides, ignore_nan, block_id=None):
+    flat = nxp.reshape(a, (-1,))
+    local_index, value = _arg_flat_index_value(flat, arg_func, ignore_nan)
+    global_index = nxp.zeros_like(local_index)
+    # Unravel the local C-order index and ravel the offset coordinates.
+    for dim in reversed(range(a.ndim)):
+        size = a.shape[dim]
+        coord = local_index % size + starts[dim][block_id[dim]]
+        global_index = global_index + coord * strides[dim]
+        local_index = local_index // size
+    shape = (1,) * a.ndim
+    return {"i": nxp.reshape(global_index, shape), "v": nxp.reshape(value, shape)}
+
+
+def _arg_global_combine(a, *, arg_func, ignore_nan, **kwargs):
+    if a["i"].size == 1:
+        return a
+    # Chunk order can differ from C order. Put the earlier index first so
+    # the backend arg function picks it on ties (including NaNs).
+    shape = (1,) * a["i"].ndim
+    indexes = nxp.reshape(a["i"], (-1,))
+    order = nxp.argsort(indexes)
+    indexes = nxp.take(indexes, order, axis=0)
+    values = nxp.take(nxp.reshape(a["v"], (-1,)), order, axis=0)
+    index, value = _arg_flat_index_value(values, arg_func, ignore_nan)
+    index = nxp.take(indexes, index, axis=0)
+    return {"i": nxp.reshape(index, shape), "v": nxp.reshape(value, shape)}
+
+
+def _arg_flat_index_value(a, arg_func, ignore_nan):
+    index = arg_func(a, axis=0, keepdims=True)
+    value = nxp.take_along_axis(a, index, axis=0)
+    if ignore_nan and nxp.isnan(value[0]):
+        # NaNs can tie with the replacement infinity used by nanargmin/max.
+        # If any non-NaN values exist, choose the first one instead.
+        index = nxp.argmax(~nxp.isnan(a), axis=0, keepdims=True)
+        value = nxp.take_along_axis(a, index, axis=0)
+    return index, value
 
 
 def _arg_map_func(a, axis, arg_func=None, size=None, block_id=None):
@@ -1392,36 +1464,6 @@ def _arg_combine(a, arg_func=None, **kwargs):
 def _arg_aggregate(a, axis=None):
     # just return index values
     return a["i"]
-
-
-def nanarg_reduction(x, /, arg_func, axis=None, *, keepdims=False, split_every=None):
-    """A reduction that returns the array indexes, not the values, and which raises for all-NaN slices."""
-    dtype = nxp.__array_namespace_info__().default_dtypes(device=x.device)["indexing"]
-    intermediate_dtype = [("i", dtype), ("v", x.dtype)]
-
-    # initial map does arg reduction on each block, and uses block id to find the absolute index within whole array
-    chunks = tuple((1,) * len(c) if i == axis else c for i, c in enumerate(x.chunks))
-    out = map_blocks(
-        partial(_arg_map_func, arg_func=arg_func),
-        x,
-        dtype=intermediate_dtype,
-        chunks=chunks,
-        axis=axis,
-        size=to_chunksize(x.chunks)[axis],
-    )
-
-    # then reduce across blocks
-    return reduction(
-        out,
-        _arg_func,
-        combine_func=partial(_arg_combine, arg_func=arg_func),
-        aggregate_func=_nanarg_aggregate,
-        axis=axis,
-        intermediate_dtype=intermediate_dtype,
-        dtype=dtype,
-        keepdims=keepdims,
-        split_every=split_every,
-    )
 
 
 def _nanarg_aggregate(a, axis=None):

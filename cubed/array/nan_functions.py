@@ -9,7 +9,6 @@ from cubed.array_api.dtypes import (
     _upcast_integral_dtypes,
 )
 from cubed.array_api.elementwise_functions import isnan, sqrt
-from cubed.array_api.manipulation_functions import reshape
 from cubed.array_api.searching_functions import where
 from cubed.array_api.statistical_functions import cumulative_prod, cumulative_sum
 from cubed.backend_array_api import namespace as nxp
@@ -24,13 +23,6 @@ from cubed.vendor.dask.array.utils import validate_axis
 def nanargmax(x, /, *, axis=None, keepdims=False, split_every=None):
     if x.dtype not in _real_numeric_dtypes:
         raise TypeError("Only real numeric dtypes are allowed in nanargmax")
-    if axis is None:
-        out_shape = (1,) * x.ndim if keepdims else ()
-        x = reshape(x, (-1,))
-        out = nanarg_reduction(
-            x, _nanargmax, axis=0, keepdims=False, split_every=split_every
-        )
-        return reshape(out, out_shape)
     return nanarg_reduction(
         x,
         _nanargmax,
@@ -54,13 +46,6 @@ def _nanargmax(a, axis=None, keepdims=None):
 def nanargmin(x, /, *, axis=None, keepdims=False, split_every=None):
     if x.dtype not in _real_numeric_dtypes:
         raise TypeError("Only real numeric dtypes are allowed in nanargmin")
-    if axis is None:
-        out_shape = (1,) * x.ndim if keepdims else ()
-        x = reshape(x, (-1,))
-        out = nanarg_reduction(
-            x, _nanargmin, axis=0, keepdims=False, split_every=split_every
-        )
-        return reshape(out, out_shape)
     return nanarg_reduction(
         x,
         _nanargmin,
